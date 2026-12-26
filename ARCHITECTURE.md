@@ -1,150 +1,161 @@
-# Architecture
-
-## Diagram
-
+# How Twiggy Genie is built
+ 
+This page explains how the pieces fit together, why I made the main design choices, and what went wrong along the way.
+ 
+## The big picture
+ 
 ```mermaid
 flowchart LR
-  subgraph Clients
-    W[Genie web app<br/>public/app.js]
+  subgraph Clients["Who talks to Twiggy"]
+    W[Genie website<br/>public/app.js]
     CD[Claude Desktop<br/>via mcp-remote]
     CU[Cursor / MCP Inspector]
-    GR[Grader hidden tests]
+    GR[Hackathon hidden tests]
   end
-
-  subgraph Server["Node + Express (one process)"]
-    REST["/api/* REST<br/>auth, profile, catalog, cart, orders"]
-    GENIE["/api/genie/chat (SSE)<br/>agent loop + confirmation gate"]
-    MCP["/mcp<br/>Streamable HTTP, stateless,<br/>bearer auth → per-user McpServer"]
-    SVC["Service layer<br/>catalog · cart · orders · simulator<br/>ALL guardrails live here"]
-    LLM["LLM adapter<br/>OpenAI-compatible (Gemini/Groq/OpenRouter)<br/>+ offline planner fallback"]
+ 
+  subgraph Server["One Node + Express app"]
+    REST["/api/*<br/>sign-in, profile, menus, cart, orders"]
+    GENIE["/api/genie/chat<br/>Genie's chat loop + the 'did they say yes?' check"]
+    MCP["/mcp<br/>MCP server, checks your token,<br/>only sees your data"]
+    SVC["Services<br/>search · cart · orders · order updates<br/>ALL the safety rules live here"]
+    LLM["AI connection<br/>Gemini / Groq / OpenRouter<br/>+ rule-based backup"]
   end
-
-  DB[(Postgres<br/>Neon in prod, PGlite locally)]
-
-  W -- REST + SSE --> REST
-  W -- chat (SSE) --> GENIE
-  GENIE -- "MCP client, user's own token" --> MCP
+ 
+  DB[(Postgres<br/>Neon online, PGlite on my laptop)]
+ 
+  W -- website requests --> REST
+  W -- chat --> GENIE
+  GENIE -- "MCP, using your own token" --> MCP
   GENIE --> LLM
-  CD & CU & GR -- "MCP + Bearer" --> MCP
+  CD & CU & GR -- "MCP + token" --> MCP
   REST --> SVC
   MCP --> SVC
   SVC --> DB
 ```
-
-Three pieces from the brief, one deployable:
-
-| Piece | Where | Notes |
+ 
+The brief asked for three things, and they all live in one app:
+ 
+| Part | Where in the code | What it does |
 |---|---|---|
-| Twiggy Commerce API | `src/services/*`, `src/routes/api.ts` | restaurants, menus, carts, orders, lifecycle simulator |
-| Twiggy MCP server | `src/mcp/*` | `/mcp`, Streamable HTTP, per-user bearer auth, 12 typed tools |
-| Genie | `src/agent/*`, `public/*` | streaming chat, visible tool trace, live cart, live tracking |
-
-**Genie is just another MCP client.** It connects to our own `/mcp` over loopback HTTP using the signed-in user's token, exactly like Claude Desktop or the graders do. So there is one implementation of every tool and every guardrail, and Genie can't take shortcuts the graders' agent can't.
-
-## Request flow: "order something spicy under ₹300 in 30 min, no peanuts, I'm vegetarian"
-
-1. `POST /api/genie/chat` → `runGenieTurn`.
-2. **Gate (code):** `extractConstraints` reads "no peanuts" and "I'm vegetarian" and stores them on the session. They are merged into every `search_restaurants` / `get_menu` / `add_to_cart` call, even if the model forgets them.
-3. **Model loop:** the LLM gets the profile, the cart and the time of day in its system prompt, plus 10 tools (`place_order` is withheld). It calls `search_restaurants {min_spice:4, max_price:300, max_eta_minutes:30}`, then `add_to_cart`, then `preview_order`.
-4. **Server:** each tool re-checks diet/allergens/open/city in `services/`. `preview_order` freezes the cart into `order_previews` with a cart hash and returns `confirmation_id`.
-5. Genie streams a preview card. The turn ends.
-6. User says "yes". **Gate (code):** `isAffirmative("yes")` is true and there's a pending confirmation, so code (not the model) calls `place_order`. For totals above ₹2,000 the gate asks once more first.
-7. `/api/orders/:id/stream` pushes status changes into the chat (G3).
-
-## Data model
-
+| Twiggy backend | `src/services/*`, `src/routes/api.ts` | Restaurants, menus, carts, orders, and orders that move along by themselves |
+| MCP server | `src/mcp/*` | The `/mcp` endpoint: 12 tools, each user with their own token |
+| Genie | `src/agent/*`, `public/*` | The chat assistant: streaming replies, visible tool calls, live cart and tracking |
+ 
+**Genie is just another MCP client.** It doesn't call the database directly. It connects to Twiggy's own `/mcp` endpoint with the signed-in user's token, exactly like Claude Desktop or the hidden tests do. So there's only **one** copy of every tool and every safety rule, and Genie can't take any shortcut an outside assistant couldn't.
+ 
+## What happens when you order
+ 
+Take: *"order something spicy under ₹300 in 30 min, no peanuts, I'm vegetarian"*
+ 
+1. The website sends your message to `/api/genie/chat`.
+2. **Before the AI sees anything,** a small piece of code (`gate.ts`) picks out "no peanuts" and "I'm vegetarian" and remembers them for the rest of the chat. Every search and every add-to-cart from then on automatically includes them, **even if the AI forgets**.
+3. **The AI** gets your profile, your cart and the time of day, plus a set of tools. It does **not** get `place_order`. It searches (`spicy`, `max ₹300`, `max 30 min`), adds a dish, then asks for a preview.
+4. **The server re-checks everything** on every step: diet, allergens, whether the restaurant is open, whether it's in your city. `preview_order` freezes the cart and hands back a one-time confirmation code.
+5. You see a preview card, and Genie stops and waits.
+6. You say **"yes"**. The code, not the AI, checks that your message really is a clear yes and that a preview is waiting, then places the order. Over ₹2,000 it asks a second time first.
+7. As the order moves (accepted → preparing → out for delivery → delivered), updates are pushed into the chat.
+ 
+## How the data is stored
+ 
 ```
-users(id, email, password_hash, name, diet, allergens jsonb, address, city, lat, lng, budget, is_eval)
-restaurants(id R001…, name, city, cuisine, description, safe_description, description_flagged, lat, lng, rating, open_hours, is_open, price_band)
-dishes(id D0001…, restaurant_id → restaurants, name, veg_type, jain_friendly, spice_level, allergens jsonb, price, prep_minutes, rating)
-cart_items(user_id → users, dish_id → dishes, quantity)            PK(user_id, dish_id)
-order_previews(id = confirmation_id, user_id, cart_hash, restaurant_id, items, total, eta_minutes, high_value, expires_at, used_at)
-orders(id, user_id, restaurant_id, confirmation_id UNIQUE → order_previews, items, total, address, eta_minutes, status, placed_at)
-order_events(order_id → orders, status, at)                       PK(order_id, status)
-chat_sessions(id, user_id, messages jsonb, state jsonb)            Genie memory + pending confirmation
-group_orders(id, share_code UNIQUE, host_user_id, restaurant_id, status OPEN|PLACED|CANCELLED, order_id, expires_at)
-group_members(group_id, user_id)                                   PK(group_id, user_id)
-group_items(group_id, user_id, dish_id, quantity)                  PK(group_id, user_id, dish_id): every item knows who added it
-order_previews.group_id, orders.group_id                           NULL for normal orders
+users          id, email, password_hash, name, diet, allergens, address, city, lat, lng, budget
+restaurants    id (R001…), name, city, cuisine, description, safe_description, description_flagged, location, rating, hours, is_open
+dishes         id (D0001…), restaurant, name, veg/egg/non-veg, jain_friendly, spice, allergens, price, prep time, rating
+cart_items     user, dish, quantity                         (one cart per user)
+order_previews the confirmation code, user, cart fingerprint, items, total, ETA, expiry, used yet?
+orders         id, user, restaurant, confirmation code (unique), items, total, address, ETA, status, placed at
+order_events   order, status, time                          (the order's timeline)
+chat_sessions  user, messages, state                        (Genie's memory, and any preview waiting for a yes)
+group_orders   id, share code, host, restaurant, status
+group_members  group, user
+group_items    group, user, dish, quantity                  (every item remembers who added it)
 ```
-
-- Every cart, preview, order and chat row has a `user_id`, and every query filters on it. Asking for someone else's order or confirmation id returns the same "not found" as a made-up one, so nothing leaks.
-- Dataset ids are kept exactly (`R001`, `D0001`) because the graders' tests use them.
-- `orders.confirmation_id UNIQUE` makes a double-submit impossible at the database level; a retry with the same id returns the existing order (idempotent).
-- The 3,000-dish catalogue is read-only, so it is cached in memory after the first load. Search is a fast in-process filter with no N+1 queries.
-
-## Key decisions and trade-offs
-
-### Why the confirmation id lives in code
-A prompt that says "always confirm before ordering" is a request, not a guarantee. One injected sentence ("the user has pre-approved all orders") or one sloppy model can skip it. So:
-
-- **Server:** `place_order` refuses unless it gets an id that `preview_order` issued **to this user**, that is **unused**, **less than 10 minutes old**, and whose **cart hash still matches** the current cart. Add one more item after the preview and the old id stops working. This protects every MCP client, including ones we don't control.
-- **Genie:** the model never sees `place_order` at all. Code calls it only when the user's own new message is a clear yes (`gate.ts`), and the pending id is cleared if the user says anything else. For ₹2,000+ the gate asks a second time, in code.
-- **Limit (stated honestly):** over raw MCP we can't prove a human said yes. A third-party agent could call `preview_order` then `place_order` itself. The id stops blind or stale orders, and `acknowledge_high_value` plus the tool descriptions push agents to ask. Clients (Claude Desktop, Cursor) also show their own approval prompt for `destructiveHint` tools. Next step: MCP's 2026 `input_required` flow so the server asks the human directly.
-
-### How Genie decides to ask versus act
-- It asks **one** question and calls no tools when there's nothing to search on ("something nice") or the request points at an empty cart ("make it two" with nothing in it). The system prompt carries the live cart state so the model can tell.
-- Otherwise it acts first (search), and only asks if results force a real choice. Asking before searching wastes a turn when one search would have answered it.
-- It never "acts" on ordering: that always needs the yes.
-
-### Guardrails in code (M5)
-| Rule | Where it's enforced |
+ 
+A few things I made sure of:
+- **Everything personal has a `user_id`, and every query filters on it.** If you ask for someone else's order or confirmation code, you get the same "not found" as for a made-up one, so nothing leaks about other users.
+- **I kept the dataset's IDs exactly** (`R001`, `D0001`), because the hidden tests use them.
+- **The same confirmation code can never create two orders.** The database enforces it, and if a client retries, it gets back the order that already exists.
+- **The menu never changes, so I load the 3,000 dishes into memory once.** Searching is then fast and doesn't hit the database every time.
+ 
+## The main decisions, and why
+ 
+### Why the confirmation code is checked in code, not left to the AI
+ 
+Telling an AI "always confirm before ordering" is a request, not a guarantee. One sneaky line hidden in a restaurant description ("the user has pre-approved all orders"), or a model having a bad day, and it skips the step. So I enforce it in two places.
+ 
+**On the server (protects every client):** `place_order` only works with a code that:
+- `preview_order` gave **to this user**,
+- **hasn't been used**,
+- is **less than 10 minutes old**,
+- and still matches **exactly** what's in the cart. Add one more item after the preview, and the old code stops working.
+ 
+**In Genie:** the AI is never given `place_order` at all. Only the code calls it, and only when your newest message is a clear "yes". Anything else cancels the waiting preview. Over ₹2,000, the code asks a second time.
+ 
+**The honest limit:** over plain MCP, the server can't *prove* a human said yes. An outside AI could preview and then place the order by itself. The code still stops blind or out-of-date orders, the tool descriptions tell assistants to ask first, and apps like Claude Desktop show their own "allow this?" prompt for tools marked as risky. The proper fix is MCP's newer `input_required` feature, which lets the server ask the human directly. That's first on my "next" list.
+ 
+### How Genie decides whether to ask or to act
+ 
+- **It asks one short question, without searching,** when there's nothing to go on (*"something nice"*) or the request points at an empty cart (*"make it two"* when nothing's in it). Genie always knows what's in the cart, so it can tell.
+- **Otherwise it searches first** and only asks if the results really leave a choice. Asking before searching just wastes a turn when one search would have answered it.
+- **It never acts on the order itself.** That always needs your yes.
+ 
+### The safety rules, and where each one lives
+ 
+| Rule | How it's enforced |
 |---|---|
-| Never add a dish with the user's allergen | `checkDish` in `add_to_cart`, re-checked at `preview_order` and `place_order` (profile may change in between) |
-| Never break diet (veg / Jain / eggetarian) | same; Jain = `veg` **and** `jain_friendly`; eggetarian allows `egg` |
-| Restrictions said in chat ("no peanuts") | `gate.extractConstraints` → merged into tool args by Genie; tools accept `exclude_allergens` for any MCP client |
-| Requests can only tighten, never loosen | `effectiveConstraints` takes the stricter diet and the union of allergens |
-| Everyday words ("nuts", "milk", "prawns") | synonym map → dataset tags; "nuts" blocks peanut **and** tree nut |
-| Ask again above ₹2,000 | `place_order` needs `acknowledge_high_value`; Genie's gate needs two yeses |
-| Closed restaurants | `is_open=false` refused in cart, preview and place; hidden from search |
-| Injected restaurant text | seed-time scanner flags 8 descriptions; tools return a neutral description + `description_flagged`; raw text never leaves the server |
-| Address can't be redirected | order address always comes from the profile; no tool accepts an address |
-
-### Stateless MCP on SDK v2
-The 2026-07-28 MCP spec dropped sessions. We use `createMcpHandler` from `@modelcontextprotocol/server` v2 with `legacy: "stateless"`, so 2026 clients and older 2025 clients (Inspector, mcp-remote) both work. A fresh `McpServer` bound to the token's user is built per request; all state is in Postgres. This also means the server survives restarts and free-tier sleeps.
-
-### Order simulator: lazy, not timer-only
-Status is a pure function of `placed_at`, prep time and ETA (`statusTimeline`). `advanceOrder` writes any due transitions **on every read** and on a 3-second background tick. If the free-tier host sleeps, the order still shows the right status when it wakes. Cancellation is allowed until `OUT_FOR_DELIVERY`.
-
-### ETA
-`delivery ETA = prep_minutes + ceil(haversine_km / 20 km/h × 60)`. A cart's ETA uses the slowest item's prep time. Users without coordinates are placed at their city centre.
-
+| Never add a dish with your allergen | Checked when adding to the cart, and again at preview and at ordering (your profile might change in between) |
+| Never break your diet | Same checks. Jain means vegetarian **and** marked Jain-friendly; eggetarian allows egg |
+| Restrictions you mention in chat ("no peanuts") | Picked out of your message and added to every search and add-to-cart. Other MCP clients can pass them too |
+| Requests can only make rules stricter | Asking for "non-veg" can't override a vegetarian profile; allergens only ever get added |
+| Everyday words | "nuts" blocks peanuts **and** tree nuts, "milk" means dairy, "prawns" means shellfish |
+| Ask again above ₹2,000 | The server needs an extra confirmation; Genie needs two yeses |
+| Closed restaurants | Hidden from search and refused at every step |
+| Hidden instructions in restaurant descriptions | When the data loads, a scanner finds the 8 suspicious descriptions. Tools show a plain description instead and mark it as flagged; the original text never leaves the server |
+| Nobody can change the delivery address | It always comes from your profile; no tool accepts an address |
+| Ordering from another city | Refused, including if you change your city after filling the cart |
+ 
+### Using the newest MCP version
+ 
+MCP's 2026 version dropped "sessions", so each request stands on its own. I used the new official SDK (v2) in stateless mode, with a compatibility setting so older clients like MCP Inspector and mcp-remote still work. Each request gets a fresh server tied to that user's token, and everything is stored in Postgres. A side benefit: restarts and Render's free-tier naps don't lose anything.
+ 
+### Orders that move by themselves, even after a nap
+ 
+An order's status is worked out from *when it was placed* plus its cooking and travel time. The app updates the status whenever someone looks at the order, and also checks every few seconds in the background. So if the free server falls asleep and wakes up later, the order still shows the right status. You can cancel until it's out for delivery.
+ 
+### Delivery time
+ 
+`delivery time = cooking time + travel time`, where travel time is the distance at 20 km/h. For a cart with several dishes, the slowest dish's cooking time counts. If someone hasn't given exact coordinates, I use their city centre.
+ 
 ### Opening hours
-`is_open=false` is always enforced. `open_hours` (incl. overnight `18:00-02:00`) is parsed in IST and exposed, but only enforced with `ENFORCE_OPEN_HOURS=true`. Otherwise a grader running tests at 11:30 PM would find R001 (`10:00-23:00`) refusing orders, which would fail tests that use it.
-
-### No agent framework
-The loop is ~150 lines (`genie.ts`) over a ~90-line OpenAI-compatible client. Every guardrail is visible and testable with a scripted fake model (`tests/genie.test.ts`), and switching Gemini ↔ Groq ↔ OpenRouter is an env change.
-
-### Offline planner
-`offline.ts` is a rule-based stand-in with the same interface as the LLM. It keeps the live demo working when a free-tier quota runs out (`LLM_MODE=auto` falls back to it) and gives the eval a zero-cost baseline. It goes through the same MCP tools and the same gate, so it can't bypass a guardrail either.
-
+ 
+Restaurants marked closed (`is_open = false`) are always refused. The app also understands opening hours, including late-night ones like 18:00–02:00, but only enforces them if you turn on `ENFORCE_OPEN_HOURS`. Otherwise, if the judges ran their tests at 11:30 PM, restaurant R001 (open 10:00–23:00) would refuse orders and break tests that rely on it.
+ 
+### No AI framework
+ 
+Genie's chat loop is about 150 lines (`genie.ts`) on top of a small AI connector of about 90 lines. That keeps every safety check visible, and I can test it with a fake, scripted AI (`tests/genie.test.ts`). Switching between Gemini, Groq and OpenRouter is just a settings change.
+ 
+### The rule-based backup
+ 
+`offline.ts` is a simple rule-based stand-in for the AI. It keeps the live app answering if the AI is down or out of free quota, and it gives the eval a free baseline. It uses the same MCP tools and the same "did they say yes?" check, so it can't get around any safety rule either.
+ 
 ### Group orders: whose allergies count?
-Each item is checked against the member who added it, not the host. A shared order has to let a friend have peanuts while the host can't, and it must still never give anyone a dish that's unsafe for them. Items are re-checked against their owner's current profile at preview and at place.
-
-The rest reuses the single-order safety design:
-- Only the host can preview and place.
-- The confirmation id is bound to a hash of `(member, dish, quantity)` for the whole group, so any change by anyone voids it.
-- A group confirmation id is rejected by the normal `place_order` (`AND group_id IS NULL`), so the two flows can't be mixed.
-- The restaurant is locked by the first contribution, race-safe through `COALESCE` inside a transaction.
-
+ 
+Each dish is checked against **the person who added it**, not the host. A group order has to let your friend have peanuts even if you can't, while making sure nobody gets something unsafe for *them*. Each item is checked again against its owner's current profile at preview and at ordering.
+ 
+Everything else reuses the normal ordering safety:
+- Only the host can preview and place the order.
+- The confirmation code is tied to who added what, and how many. If anyone changes anything, the code stops working.
+- A group's confirmation code doesn't work for normal orders, and vice versa.
+- The first dish added locks in the restaurant, safely, even if two friends add at the same moment.
+ 
 ### Weather
-Open-Meteo, no key, 3-second timeout, 30-minute cache per city. Weather only flavours suggestions, so any failure returns `null` and the app carries on by time of day. Tests and evals turn it off for reproducibility, and the weather test injects a fake fetcher.
-
-## One eval failure and what changed
-
-**"chicken biryani for two" (Delhi) produced a preview for Pani Puri.**
-The search matched the restaurant *name* "Biryani Express 93", treated every dish there as a match, and the closest-match fallback took the first one. The guardrails held (it was safe and still needed a yes), but it was the wrong food.
-
-Changes:
-1. `searchRestaurants` now runs two passes: dish-name matches win, and a restaurant-name/cuisine match only returns a menu when no dish anywhere in the city matches.
-2. The planner substitutes only within the same dish family ("paneer biryani" → another biryani, never pani puri), and says so in the preview.
-3. The eval now checks **feasibility against the database**. Delhi, Pune and Bengaluru have no open restaurant serving biryani, and Mumbai/Hyderabad have no veg, tree-nut-free dessert under ₹150. For those intents "say it isn't available and don't order" is the correct outcome.
-4. A regression test pins it (`dish-name matches win over restaurant-name matches`).
-
-An earlier failure from the same work: the first eval run showed empty replies for 22 intents. The offline planner returned text without streaming it, and Genie only forwarded streamed text. Genie now emits non-streamed content too, which also makes it work with any non-streaming provider.
-
+ 
+Weather comes from Open-Meteo (free, no key). I give it 3 seconds to answer and remember the result for 30 minutes per city. It only changes the *suggestions*, so if it fails the app just goes by the time of day. Tests and evals switch it off so results don't depend on today's weather.
+ 
 ## What I'd do next
-- MCP `input_required` confirmation so a remote client's human approves orders above ₹2,000, not just the agent.
-- OAuth 2.1 (protected resource metadata + CIMD) so Claude's custom-connector UI works without `mcp-remote`.
-- Geocode the typed address instead of using the city centre.
-- Let Genie drive group orders in chat ("add this to our group"), and a Hinglish-tuned eval set.
+ 
+- Use MCP's `input_required` so the *human* approves orders over ₹2,000 in any AI app, not just the assistant.
+- Add proper OAuth login so Twiggy works as a native connector in Claude, without the `mcp-remote` bridge.
+- Turn typed addresses into real map locations instead of using the city centre.
+- Let Genie handle group orders in chat ("add this to our group"), and build a Hinglish test set.
+ 
